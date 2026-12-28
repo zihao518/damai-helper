@@ -1,0 +1,141 @@
+package com.example.damaihelper;
+import android.app.*;
+import android.content.*;
+import android.net.Uri;
+import android.os.*;
+import android.provider.Settings;
+import android.widget.Toast;
+import androidx.core.content.FileProvider;
+import java.io.*;
+import java.net.*;
+import org.json.*;
+
+public class UpdateChecker {
+    private static volatile boolean checking=false;
+    private static volatile boolean dialogShowing=false;
+    private static final String API="https://api.github.com/repos/zihao518/damai-helper/releases/latest";
+    private static final String[] PROXIES={"","https://gh-proxy.com/","https://ghfast.top/","https://ghproxy.net/"};
+    public static void check(Activity act, boolean manual){
+        if(checking||dialogShowing)return;
+        checking=true;
+        new Thread(()->{
+            try{
+                BufferedReader r=null;Exception lastErr=null;
+                for(String prefix:PROXIES){
+                    try{
+                        HttpURLConnection c=(HttpURLConnection)new URL(prefix+API).openConnection();
+                        c.setConnectTimeout(8000);c.setReadTimeout(10000);
+                        c.setRequestProperty("Accept","application/vnd.github+json");
+                        c.setRequestProperty("User-Agent","damai-helper");
+                        if(c.getResponseCode()>=400)throw new java.io.IOException("HTTP "+c.getResponseCode());
+                        r=new BufferedReader(new InputStreamReader(c.getInputStream()));break;
+                    }catch(Exception e){lastErr=e;}
+                }
+                if(r==null)throw lastErr!=null?lastErr:new java.io.IOException("check failed");
+                StringBuilder sb=new StringBuilder();String line;
+                while((line=r.readLine())!=null)sb.append(line);
+                JSONObject j=new JSONObject(sb.toString());
+                String tag=j.getString("tag_name").replace("v","");
+                String notes=j.optString("body","");
+                String apkUrl=null;String apkName=null;
+                JSONArray assets=j.getJSONArray("assets");
+                for(int i=0;i<assets.length();i++){
+                    JSONObject a=assets.getJSONObject(i);
+                    if(a.getString("name").endsWith(".apk")){
+                        apkUrl=a.getString("browser_download_url");apkName=a.getString("name");break;
+                    }
+                }
+                String cur=act.getPackageManager().getPackageInfo(act.getPackageName(),0).versionName;
+                checking=false;
+                if(apkUrl!=null && compare(tag,cur)>0){
+                    String url=apkUrl,name=apkName;
+                    act.runOnUiThread(()->{if(!act.isFinishing()&&!act.isDestroyed())showDialog(act,cur,tag,notes,url,name);});
+                }else if(manual){
+                    act.runOnUiThread(()->Toast.makeText(act,"已是最新版 v"+cur,Toast.LENGTH_SHORT).show());
+                }
+            }catch(Exception e){
+                checking=false;
+                if(manual)act.runOnUiThread(()->Toast.makeText(act,"检查更新失败："+e.getMessage(),Toast.LENGTH_LONG).show());
+            }
+        }).start();
+    }
+    private static int compare(String a,String b){
+        String[] x=a.split("\\."),y=b.split("\\.");
+        for(int i=0;i<Math.max(x.length,y.length);i++){
+            int xi=i<x.length?Integer.parseInt(x[i]):0;
+            int yi=i<y.length?Integer.parseInt(y[i]):0;
+            if(xi!=yi)return xi-yi;
+        }
+        return 0;
+    }
+    private static void showDialog(Activity act,String cur,String tag,String notes,String url,String name){
+        android.widget.LinearLayout root=new android.widget.LinearLayout(act);
+        root.setOrientation(android.widget.LinearLayout.VERTICAL);
+        int pad=(int)(24*act.getResources().getDisplayMetrics().density);
+        root.setPadding(pad,pad,pad,pad/2);
+        android.widget.TextView title=new android.widget.TextView(act);
+        title.setText("发现新版本");title.setTextSize(20);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        title.setTextColor(0xFF222222);root.addView(title);
+        android.widget.TextView ver=new android.widget.TextView(act);
+        ver.setText("v"+cur+"  →  v"+tag);ver.setTextSize(16);
+        ver.setTextColor(0xFFE02E24);ver.setPadding(0,pad/2,0,0);root.addView(ver);
+        String clean=notes==null?"":notes.replaceAll("https?://\\S+","").replace("**Full Changelog**:","").replace("**","").trim();
+        if(!clean.isEmpty()){
+            android.widget.TextView nt=new android.widget.TextView(act);
+            nt.setText(clean);nt.setTextSize(14);nt.setTextColor(0xFF666666);
+            nt.setPadding(0,pad/2,0,0);root.addView(nt);
+        }
+        dialogShowing=true;
+        AlertDialog dlg=new AlertDialog.Builder(act).setView(root)
+            .setPositiveButton("下载安装",(d,w)->download(act,url,name))
+            .setNegativeButton("稍后再说",null)
+            .setOnDismissListener(d->dialogShowing=false)
+            .create();
+        dlg.setCanceledOnTouchOutside(false);
+        dlg.show();
+    }
+    private static void download(Activity act,String url,String name){
+        Toast.makeText(act,"开始下载 "+name,Toast.LENGTH_SHORT).show();
+        new Thread(()->{
+            try{
+                File dir=new File(act.getExternalCacheDir(),"update");
+                if(!dir.exists())dir.mkdirs();
+                File out=new File(dir,name);
+                String[] mirrors={"", "https://gh-proxy.com/", "https://ghfast.top/", "https://ghproxy.net/", "https://mirror.ghproxy.com/"};
+                InputStream in=null;Exception last=null;
+                for(String prefix:mirrors){
+                    try{
+                        HttpURLConnection c=(HttpURLConnection)new URL(prefix+url).openConnection();
+                        c.setInstanceFollowRedirects(true);
+                        c.setConnectTimeout(8000);c.setReadTimeout(30000);
+                        c.setRequestProperty("User-Agent","damai-helper");
+                        if(c.getResponseCode()>=400)throw new java.io.IOException("HTTP "+c.getResponseCode());
+                        in=c.getInputStream();break;
+                    }catch(Exception e){last=e;}
+                }
+                if(in==null)throw last!=null?last:new java.io.IOException("download failed");
+                FileOutputStream fos=new FileOutputStream(out);
+                byte[] buf=new byte[8192];int n;
+                while((n=in.read(buf))>0)fos.write(buf,0,n);
+                fos.close();in.close();
+                act.runOnUiThread(()->install(act,out));
+            }catch(Exception e){
+                act.runOnUiThread(()->Toast.makeText(act,"下载失败："+e.getMessage(),Toast.LENGTH_LONG).show());
+            }
+        }).start();
+    }
+    private static void install(Activity act,File apk){
+        if(Build.VERSION.SDK_INT>=26 && !act.getPackageManager().canRequestPackageInstalls()){
+            Toast.makeText(act,"请先允许本应用安装未知应用，然后重新点下载安装",Toast.LENGTH_LONG).show();
+            act.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:"+act.getPackageName())));
+            return;
+        }
+        Uri uri=FileProvider.getUriForFile(act,act.getPackageName()+".fileprovider",apk);
+        Intent i=new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(uri,"application/vnd.android.package-archive");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_ACTIVITY_NEW_TASK);
+        act.startActivity(i);
+    }
+}
